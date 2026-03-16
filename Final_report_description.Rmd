@@ -1,0 +1,280 @@
+---
+title: "STA 141A:  Predicting Wildfire Incidence in the United States"
+author:  "Yujie Zhou"
+output: html_document
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+    library(dplyr)
+    library(ggplot2)
+    library(tidyverse)
+    library(slider)
+    library(pROC)
+    library(xgboost)
+    library(Matrix)
+
+```
+####ABSTRACT
+In my project, I use the subset of historical wildfire records, since the original data set is too large, if I use the entire dataset, there will be a lot of "useless" records for this project, because for most of the records their fire size is pretty small, in that case, we can not consider it as a real wildfire, so I choose to use notable wildfire. Any firesize that are equal or greater than 300 ares will be considered as a notable wildfire in this project. I will use the fire year, day of discovery, fire size, latitude, longitude, and state to construct my predict model, and I will use 2 patterns temporal and spatial to modeled these variable in order to indicate the relation between location and time. Then, I use the baseline model and random forest model to interpret the relationship among each predictor.finally, I use the AUC to check if there is any data leakage. Overall, this project's goal is to predict the wildfire using 2 patterns.
+
+### 1. Data Preprocessing
+
+```{r}
+wildfires <- read_csv("wildfires_sample_100k (1).csv") %>%
+  select(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE, STATE, DISCOVERY_DATE, CONT_DATE, CONT_DOY) %>%
+  mutate(STATE = as.factor(STATE)) %>%
+  filter(!is.na(FIRE_YEAR),!is.na(DISCOVERY_DOY),!is.na(FIRE_SIZE),!is.na(LATITUDE),!is.na(LONGITUDE),!is.na(DISCOVERY_DATE))
+glimpse(wildfires)
+###Temporal patterns
+fires <- wildfires %>%
+  mutate(FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"),format = "%Y-%j"),
+    YEAR = year(FIRE_DATE),
+    MONTH = month(FIRE_DATE)) %>%
+  filter(!is.na(FIRE_DATE))
+###Notable fire threshold
+notable_threshold_acres <- 300
+
+n_fires <- fires %>%
+  filter(FIRE_SIZE >= notable_threshold_acres) %>%
+  mutate(
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE),
+    ym = YEAR * 100 + MONTH
+  )
+cat("Number of notable fires:", nrow(n_fires))
+###Spatial patterns
+grid_month_fire <- n_fires %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(n_fires = n(),.groups = "drop") %>%
+  mutate(fire_this_month = 1)
+
+head(grid_month_fire)
+###build panal
+all_grids <- grid_month_fire %>% distinct(lat_bin, lon_bin)
+start_date <- ymd(paste0(min(grid_month_fire$ym) %/% 100, "-", min(grid_month_fire$ym) %% 100, "-01"))
+end_date   <- ymd(paste0(max(grid_month_fire$ym) %/% 100, "-", max(grid_month_fire$ym) %% 100, "-01"))
+
+all_months <- tibble(date = seq.Date(start_date, end_date, by = "month")) %>%
+  mutate(year = year(date),month = month(date),ym = year * 100 + month) %>%
+  select(ym, year, month)
+panel <- crossing(all_grids, all_months) %>%
+  left_join(grid_month_fire,by = c("lat_bin", "lon_bin", "ym"))%>%
+ mutate(n_fires = coalesce(n_fires, 0),fire_this_month = coalesce(fire_this_month, 0))
+
+glimpse(panel)
+###predict
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    y_next = lead(fire_this_month, n = 1L)
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(y_next))
+table(panel$y_next)
+
+###baseline
+grid_state <- n_fires %>%
+  group_by(lat_bin, lon_bin, STATE) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  arrange(lat_bin, lon_bin, desc(count)) %>%
+   group_by(lat_bin, lon_bin) %>%
+  summarise(state = first(STATE), .groups = "drop")
+panel <- panel %>%
+  left_join(grid_state, by = c("lat_bin", "lon_bin")) %>%mutate(state = as.factor(state))
+
+panel %>% select(state) %>% summary
+
+###Seasonality: Cyclical month encoding
+panel <- panel %>%
+  mutate(month_sin = sin(month * pi * 2 / 12),month_cos = cos(month * pi * 2 / 12))
+###lagged fire history
+grid_fire_size <- n_fires %>%group_by(lat_bin, lon_bin, ym) %>%
+  summarise(fire_size = mean(FIRE_SIZE),.groups = "drop")
+
+panel <- panel %>%
+  left_join(grid_fire_size, by = c("lat_bin", "lon_bin", "ym")) %>%
+  mutate(fire_size = coalesce(fire_size, 0)) %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(fire_lag12  = lag(n_fires, 12, default = 0),fire_roll3  = slide_dbl(n_fires,sum, .before = 2,  .complete = FALSE),fire_roll12 = slide_dbl(n_fires,sum, .before = 11, .complete = FALSE),size_roll3  = slide_dbl(fire_size,sum, .before = 2,  .complete = FALSE),size_roll12 = slide_dbl(fire_size,sum, .before = 11, .complete = FALSE)) %>%
+  ungroup()
+
+panel %>%
+  select(n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3, size_roll12) %>%
+  summary()
+###Required output: dataset summary table
+dataset_summary <- tibble(
+  n_rows = nrow(panel),
+  year_min = min(panel$year),
+  year_max = max(panel$year),
+  spatial_unit = "1° x 1° lat-lon grid (floor bins)",
+  temporal_unit = "monthly",
+  outcome = "y_next = 1 if any notable fire occurs in grid cell next month",
+  predictors = "lat_bin, lon_bin, state, month_cos, month_sin, year, 
+    n_fires, fire_lag12, fire_roll3, fire_roll12, 
+    size_roll3, size_roll12"
+)
+
+dataset_summary
+```
+
+####in this section, the main goal is to convert the data, I choose FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE, STATE, DISCOVERY_DATE, CONT_DATE, CONT_DOY,because I think these data will help me to predict where the notable wildfire happened in some certain area, and I use is.na code to due with the NA value. By using these data, I can predict how large is the firesize, when it is happen and where it is happen. the fist thing I did, it to convert the FIRE_YEAR AND DISCOVERY_DATE in a new variable, the varibale can show as a time unit. For the spatail unit, I learn from the example project, I decide to use 1*1 grid cells, because I think it is the easist way for this projet to conctruct a spece model by using the LATIDUDE AND LONGITUDE. I combine the grid and month, create a new variable fire_this _month, in this way we can konw the number of notable fire in a certain place a month. the panel was to sum all the grid and month by using crossing(all_grids, all_month), one impretant thing here is to ensure if there is no wildfire happen in a month the output shoube be 0 instead of NA.
+
+
+### 2. Exploratory Data Analysis  
+
+```{r}
+eda_spatial <- panel %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(fire_rate = mean(y_next),.groups = "drop")
+
+ggplot(eda_spatial, aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  coord_quickmap(xlim = c(-125, -65), ylim = c(25, 50)) +
+  geom_tile() +
+  labs(
+    title = "Spatial pattern: Mean next-month notable-fire rate by grid cell",
+    x = "Longitude bin (floor)",
+    y = "Latitude bin (floor)",
+    fill = "Mean y_next"
+  )
+
+eda_month <- panel%>%group_by(month)%>%summarise(mean_y_next=mean(y_next),.group="drop")
+ggplot(eda_month, aes(x = month, y = mean_y_next)) +
+  geom_line(linewidth=2) +
+  geom_point() +
+  scale_x_continuous(breaks = 1:12) +
+  labs(title = "Seasonality: Mean probability of a notable fire in the next month",x = "Month",y = "Mean of y_next")
+```
+
+**Minimum required output:** The report should include at least **two** exploratory plots that demonstrate the spatial and temporal patterns of wildfires. Each plot should be accompanied by a brief interpretation.
+####this 2 plot is tring to show that is there any relationship space and time in the data set, by looking at the first plot we can esily find that some place have more numbers of wildfire, so it will be useful for the prediction task. and ofe the second plot, we can find which month have the highest rate of having wildfire
+
+### 3. Modeling
+
+In this section, you will specify and justify the predictive models. You must fit at least **two** models:
+
+1. **Baseline model.** A simple and interpretable model (e.g., logistic regression) that establishes a performance benchmark. Attend discussion session to get code for this baseline model!
+```{r}
+model_df <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0, 1))) %>%
+  select(y_next, lat_bin, lon_bin, state, 
+         month_cos, month_sin, year, 
+         n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3, size_roll12)
+glimpse(model_df)
+feat_formula <- y_next ~ lat_bin + lon_bin + state + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12
+model1<- glm(feat_formula, data = model_df, family = binomial)
+model1
+summary(model1)
+plot(model1)
+```
+2. **Model of your choice.** This is the model that you choose, after careful examination of the dataset. Ideally, your model should outperform the baseline model. 
+```{r}
+library(randomForest) 
+model2 <- randomForest(feat_formula,data = model_df,ntree = 300,mtry = 4,importance = TRUE)
+summary(model2)
+plot(model2, main = "random forest model",
+     ylim = c(0, 0.05))
+legend("topright",
+       legend = c("OOB", "Class 0", "Class 1"),
+       col = c("black", "red", "blue"),
+       lty = 1:3,
+       cex = 0.8)
+```
+
+####I choose the random forst as my second model because I think compare to the logistic regression, the rf can better express more complex relation among the variable, for me I think the wildfire is very hard to predict, and the reasons that can affect the fire are also complex, by using the rf I can better oberserve the the nonliner relation among the varibale.
+
+
+
+### 4. Model Fitting and Validation
+
+This section evaluates how well the models fit historical data and how they generalize over time. You need to use a proper validation method that respect the temporal structure. In other words, the model should avoid data leakage such as predicting outcomes in the past using models trained by future data. 
+
+The performance of the models should be evaluated by proper metrics. One required metric is the Area Under the ROC Curve (AUC). If AUC is not fully appropriate for your second model, you may include additional metrics, but AUC must still be reported for both models.
+
+```{r}
+years_sorted <- sort(unique(model_df$year))
+min_train_years <- 3
+
+fold_results <- tibble(
+  train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+  valid_year     = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]
+) %>%
+  mutate(
+    auc_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      fit   <- glm(feat_formula, data = train, family = binomial)
+      p_hat <- predict(fit, newdata = valid, type = "response")
+      roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      as.numeric(auc(roc_obj))}),
+    auc_rf = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      rf_fit <- randomForest(feat_formula, data = train, ntree = 300, mtry = 4, importance = FALSE)
+      rf_prob <- predict(rf_fit, newdata = valid, type = "prob")[, "1"]
+      roc_obj <- roc(response = valid$y_next, predictor = rf_prob, quiet = TRUE)
+      as.numeric(auc(roc_obj))
+    })
+  )
+fold_results
+```
+
+```{r}
+fold_long <- fold_results %>%
+  pivot_longer(
+    cols = c(auc_glm, auc_rf),
+    names_to = "model",
+    values_to = "auc"
+  )
+
+ggplot(fold_long, aes(x = valid_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Time-aware cross-validation: AUC by validation year",
+    x = "Validation year",
+    y = "AUC",
+    color = "Model"
+  ) +
+  theme_minimal()
+trainend2<- max(fold_results$train_end_year)
+year2<- max(fold_results$valid_year)
+train2<- model_df %>% filter(year<=trainend2)
+final2<- model_df %>% filter(year ==year2)
+
+
+fit1<- glm(feat_formula, data =train2, family = binomial)
+p1<- predict(fit1, newdata =final2, type = "response")
+roc1<-roc(response = final2$y_next,predictor=p1,quiet=TRUE)
+
+
+fit2 = randomForest(feat_formula, data = train2, ntree = 300, mtry = 4)
+p2 = predict(fit2, newdata =final2, type = "prob")[, "1"]
+roc2 = roc(response =final2$y_next,predictor=p2,quiet = TRUE)
+
+roc_df=bind_rows(tibble(fpr = 1 - roc1$specificities, tpr = roc1$sensitivities, model="Logistic"),tibble(fpr = 1 - roc2$specificities, tpr = roc2$sensitivities, model="Random Forest"))
+ggplot(roc_df, aes(fpr, tpr, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  coord_equal() +
+  labs(title = paste0("ROC Comparison (Valid Year = ",year2, ")"),
+       x = "FPR", y = "TPR", color = "model") +
+  theme_minimal()
+cat("linear AUC:", round(as.numeric(auc(roc1)), 4), "\n")
+cat("Radnome forest AUC:", round(as.numeric(auc(roc2)), 4), "\n")
+cat("randome forest vs linear",
+    round(mean(fold_results$auc_rf) / mean(fold_results$auc_glm) * 100, 2) - 100, "%\n")
+```
+
+
+### 5. Summary
+####for the AUC ouycome, we can find that both model's value are greater than 0.5, we can know that both model can help to predict the wildfire in some level. Because of the fluctuate from year to year we can know that it is hard to perfect predict the wildfire since there are so many factor can casued a fire in different years, but we can compare the 2 model, for most part the rf model's line is higher than the logestical's line, thin outcome can also shows that the fators that can cause the wildfire is very complex, it is not a simple linear relationship, so use the random forest moderl is better than the baseline model. For the ROC comparison, first we can tells that the two moderl are better thna the random guess, because they are above the diganl. if we compare the 2 model we can still find that the random forest moderl is above the baseline model, so the random forest model have the better ability to predict the fire
+
